@@ -189,29 +189,58 @@ __global__ void all_reduce_norm_barrier_kernel(real* const l2_norm,
     assert(1 == blockDim.x * blockDim.y * blockDim.z * gridDim.x * gridDim.y * gridDim.z);
     real l2_norm_sum = 0.0;
 #if __CUDA_ARCH__ >= 900
+    // The partial_l2_norm_[uc|mc]->value location is:
+    // - written via the unicast (UC) aliases partial_l2_norm_uc->value in the previous kernel before the barrier below,
+    // - read via different multicast (MC) aliases partial_l2_norm_uc->value after the barrier below.
+    //
+    // We use a split "barrier arrive-alias-release" + "barrier wait-alias-acquire" to make accesses
+    // through aliases before the barrier visible to accesses through any other alias after the barrier.
+    // It does not make accesses across aliases by the issuing thread visible to each other before the barrier, avoiding a
+    // MEMBAR.SYS.
+    //
+    // The "barrier arrive-release" pattern is built using "fence.proxy.alias.release.sys; multimem.red.relaxed.sys.add".
+    asm volatile("fence.proxy.alias.release.sys;" ::: "memory");
+
     // atomic reduction to all replicas
-    // this can be conceptually thought of as __threadfence_system(); atomicAdd_system(arrival_counter_mc, 1);
-    // See https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-multimem-ld-reduce-multimem-st-multimem-red
-    // for multimem PTX doc
-    asm volatile ("multimem.red.release.sys.global.add.u32 [%0], %1;" ::"l"(&(partial_l2_norm_mc->arrival_counter)), "n"(1) : "memory");
+    // multimem.red on partial_l2_norm_mc->arrival_counter and ld.relaxed on partial_l2_norm_uc->arrival_counter alias on the same physical memory.
+    // As the counter only increases and each GPU contributes exactly 1, reaching expected_count implies this GPU's own
+    // multimem.red has landed in the local replica. If the poll gets ahead of other GPUs' red, the loop only spins longer.
+    // This operation builds a release pattern with the fence.proxy.alias.release.sys above (it does not need to be a .release operation).
+    asm volatile ("multimem.red.relaxed.sys.global.add.u32 [%0], %1;" ::"l"(&(partial_l2_norm_mc->arrival_counter)), "n"(1) : "memory");
 
-    // Need a fence between MC and UC access to the same memory:
-    // - fence.proxy instructions establish an ordering between memory accesses that may happen through different proxies
-    // - Value .alias of the .proxykind qualifier refers to memory accesses performed using virtually aliased addresses to the same memory location.
-    // from https://docs.nvidia.com/cuda/parallel-thread-execution/#parallel-synchronization-and-communication-instructions-membar
-    asm volatile ("fence.proxy.alias;" ::: "memory");
+    // Each GPU accesses the barrier with an atomic reduction (multimem.red.relaxed.sys.global.add.u32) that uses
+    // a different alias from that of any other GPU:
+    // - These accesses remain atomic with respect to each other despite being performed through different aliases.
+    // - No alias proxy fencing is needed between multimem.red on the MC aliases to arrival_counter and ld.relaxed on the UC aliases below
+    // because accesses via one alias eventually become available to other aliases if the accesses are system-scope.
+    // See [8.6.1 Strong Proxy Accesses](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#strong-proxy-accesses)
 
-    // spin wait with acquire ordering on UC mapping till all peers have arrived in this iteration
+    // Spin-wait on the UC mapping until all peers have arrived.
     // Note: all ranks reach an MPI_Barrier after this kernel, such that it is not possible for the barrier to be unblocked by an
     // arrival of a rank for the next iteration if some other rank is slow.
-    cuda::atomic_ref<unsigned int, cuda::thread_scope_system> ac(partial_l2_norm_uc->arrival_counter);
-    while (expected_count > ac.load(cuda::memory_order_acquire));
+    unsigned int arrivals;
+    do {
+        // This load builds an acquire pattern with the fence.proxy.alias.acquire.sys below (it does not need to be an .acquire operation).
+        asm volatile("ld.relaxed.sys.global.u32 %0, [%1];" : "=r"(arrivals) : "l"(&(partial_l2_norm_uc->arrival_counter)) : "memory");
+    } while (expected_count > arrivals);
 
-    // Atomic load reduction from all replicas. It does not provide ordering so it can be relaxed.
+    // The "barrier arrive-alias-release" above synchronizes with this "barrier wait-alias-acquire"
+    // (`ld.relaxed.sys; fence.proxy.alias.acquire.sys`).
+    // This synchronization ensures that all writes through the UC aliases partial_l2_norm_uc->value from the previous kernel
+    // are also visible through the MC aliases of the same memory in all participating GPUs after the following
+    // fence.proxy.alias.acquire.sys.
+    // 
+    // Note: fence.proxy.alias.acquire.sys invalidates L1 data and prevents the implementation
+    // from reordering multimem.ld_reduce before the ld.relaxed of the barrier. 
+    // This L1 data invalidate is redundant if all accesses after the barrier are .sys scope.
+    asm volatile("fence.proxy.alias.acquire.sys;" ::: "memory");
+
+    // Load reduction from all replicas.
+    // While multiple GPUs load concurrently, these reads do not race with any writes due to the barrier, so .weak is enough.
 #ifdef USE_DOUBLE
-    asm volatile ("multimem.ld_reduce.relaxed.sys.global.add.f64 %0, [%1];" : "=d"(l2_norm_sum) : "l"(&(partial_l2_norm_mc->value)) : "memory");
+    asm volatile ("multimem.ld_reduce.weak.global.add.f64 %0, [%1];" : "=d"(l2_norm_sum) : "l"(&(partial_l2_norm_mc->value)) : "memory");
 #else
-    asm volatile ("multimem.ld_reduce.relaxed.sys.global.add.f32 %0, [%1];" : "=f"(l2_norm_sum) : "l"(&(partial_l2_norm_mc->value)) : "memory");
+    asm volatile ("multimem.ld_reduce.weak.global.add.f32 %0, [%1];" : "=f"(l2_norm_sum) : "l"(&(partial_l2_norm_mc->value)) : "memory");
 #endif
 #endif
     *l2_norm = std::sqrt(l2_norm_sum);
