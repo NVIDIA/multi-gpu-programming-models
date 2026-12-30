@@ -389,7 +389,7 @@ int main(int argc, char* argv[]) {
                     // reset everything for next iteration
                     l2_norms[prev] = 0.0;
                     *(l2_norm_bufs[prev].h) = 0.0;
-                    CUDA_RT_CALL(cudaMemcpyAsync(l2_norm_bufs[prev].d, l2_norm_bufs[curr].h,
+                    CUDA_RT_CALL(cudaMemcpyAsync(l2_norm_bufs[prev].d, l2_norm_bufs[prev].h,
                                                  sizeof(real), cudaMemcpyHostToDevice,
                                                  reset_l2_norm_stream));
                     CUDA_RT_CALL(
