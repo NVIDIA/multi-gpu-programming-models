@@ -27,9 +27,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
-#include <cstdlib>
 
 #include <omp.h>
 
@@ -72,7 +72,7 @@ const int num_colors = sizeof(colors) / sizeof(uint32_t);
                     "with "                                                                 \
                     "%s (%d).\n",                                                           \
                     #call, __LINE__, __FILE__, cudaGetErrorString(cudaStatus), cudaStatus); \
-            exit( cudaStatus );                                                             \
+            exit(cudaStatus);                                                               \
         }                                                                                   \
     }
 
@@ -326,7 +326,7 @@ int main(int argc, char* argv[]) {
 #pragma omp master
             {
                 for (int i = 0; i < 2; ++i) {
-                    l2_norms[i] = 1.0;
+                    l2_norms[i] = 0.0;
                 }
             }
 
@@ -387,9 +387,12 @@ int main(int argc, char* argv[]) {
 #pragma omp barrier
 
                     // reset everything for next iteration
-                    l2_norms[prev] = 0.0;
+#pragma omp single nowait
+                    {
+                        l2_norms[prev] = 0.0;
+                    }
                     *(l2_norm_bufs[prev].h) = 0.0;
-                    CUDA_RT_CALL(cudaMemcpyAsync(l2_norm_bufs[prev].d, l2_norm_bufs[curr].h,
+                    CUDA_RT_CALL(cudaMemcpyAsync(l2_norm_bufs[prev].d, l2_norm_bufs[prev].h,
                                                  sizeof(real), cudaMemcpyHostToDevice,
                                                  reset_l2_norm_stream));
                     CUDA_RT_CALL(
